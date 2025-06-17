@@ -42,15 +42,31 @@
 // 位置控制相关定义
 #define STEPS_PER_REVOLUTION 6400   // 每圈步数（根据细分设置）
 #define POSITION_TOLERANCE   10     // 位置容差（步数）
-#define MAX_POSITION_ERROR   640000   // 最大位置误差（步数）
+#define MAX_POSITION_ERROR   6400000   // 最大位置误差（步数）
 #define MAX_SINGLE_MOVE      800    // 单次最大移动步数
-#define MAX_FREQUENCY        8000   // 最大频率
+#define MAX_FREQUENCY        32000   // 最大频率
 
 // 闭环控制模式
 typedef enum {
     CONTROL_MODE_OPEN_LOOP = 0,     // 开环控制模式
-    CONTROL_MODE_CLOSED_LOOP        // 闭环控制模式
+    CONTROL_MODE_CLOSED_LOOP,       // 闭环控制模式
+    CONTROL_MODE_CONTINUOUS         // 连续匀速转动模式
 } control_mode_t;
+
+// 连续转动控制结构
+typedef struct {
+    bool is_running;           // 运行状态
+    float target_speed_rads;   // 目标速度 (rad/s)
+    float current_speed_rads;  // 当前速度 (rad/s)
+    uint32_t target_freq_hz;   // 目标频率 (Hz)
+    uint32_t current_freq_hz;  // 当前频率 (Hz)
+    uint8_t target_direction;  // 目标方向
+    uint8_t current_direction; // 当前方向
+    bool speed_changed;        // 速度改变标志
+    bool direction_changed;    // 方向改变标志
+    uint32_t accel_step_hz;    // 加速步长 (Hz/100ms)
+    uint32_t decel_step_hz;    // 减速步长 (Hz/100ms)
+} continuous_control_t;
 
 static const char *TAG = "stepper_motor_usb";
 
@@ -66,6 +82,7 @@ typedef struct {
     bool is_running;           // 运行状态
     uint32_t total_steps_done; // 已完成总步数
     control_mode_t mode;       // 控制模式
+    bool continuous_mode;      // 连续转动模式标志
 } stepper_motor_config_t;
 
 // 闭环控制专用结构
@@ -98,6 +115,7 @@ typedef struct {
     uint16_t last_raw_angle;   // 上次原始角度值
     int32_t full_rotations;    // 完整圈数
     bool first_read;           // 首次读取标志
+    uint32_t max_frequency;    // 最大频率(位置闭环的速度上限)
 } position_control_t;
 
 // 命令结构
@@ -130,12 +148,13 @@ static stepper_motor_config_t motor_config = {
     .uniform_steps = 5000,
     .decel_steps = 500,
     .uniform_speed_hz = 2000,
-    .start_freq_hz = 500,
+    .start_freq_hz = 1000,
     .end_freq_hz = 1500,
     .direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE,
     .is_running = false,
     .total_steps_done = 0,
-    .mode = CONTROL_MODE_OPEN_LOOP
+    .mode = CONTROL_MODE_OPEN_LOOP,
+    .continuous_mode = false
 };
 
 static closed_loop_control_t closed_loop = {
@@ -165,8 +184,40 @@ static position_control_t position_control = {
     .last_last_error = 0.0f,
     .last_raw_angle = 0,
     .full_rotations = 0,
+    .max_frequency = MAX_FREQUENCY,
     .first_read = true
 };
+
+static continuous_control_t continuous_control = {
+    .is_running = false,
+    .target_speed_rads = 0.0f,
+    .current_speed_rads = 0.0f,
+    .target_freq_hz = 0,
+    .current_freq_hz = 0,
+    .target_direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE,
+    .current_direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE,
+    .speed_changed = false,
+    .direction_changed = false,
+    .accel_step_hz = 1500,      // 每100ms增加1500Hz
+    .decel_step_hz = 2500       // 每100ms减少2500Hz (减速更快)
+};
+
+/**
+ * @brief Hz转换为rad/s
+ */
+static float hz_to_rads(uint32_t freq_hz)
+{
+    return (float)freq_hz * 2.0f * M_PI / (float)STEPS_PER_REVOLUTION;
+}
+
+/**
+ * @brief rad/s转换为Hz
+ */
+static uint32_t rads_to_hz(float speed_rads)
+{
+    return (uint32_t)(speed_rads * (float)STEPS_PER_REVOLUTION / (2.0f * M_PI));
+}
+
 
 /**
  * @brief 发送USB反馈消息
@@ -209,14 +260,50 @@ static void process_motor_command(const char* cmd, const char* params)
         }
     }
     else if (strcmp(cmd, "SET_SPEED") == 0) {
-        uint32_t speed = atoi(params);
-        if (speed >= 100 && speed <= 10000) {
-            motor_config.uniform_speed_hz = speed;
-            snprintf(tx_buffer, BUFFER_SIZE, "设置速度为: %lu Hz\n", speed);
-            send_usb_feedback(tx_buffer);
-            ESP_LOGI(TAG, "设置速度为: %lu Hz", speed);
+        float speed_input = atof(params);
+        
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            // 连续转动模式：输入为rad/s
+            if (speed_input >= 0.1f && speed_input <= 50.0f) { // 限制在0.1-50 rad/s
+                uint32_t target_freq_hz = rads_to_hz(speed_input);
+                
+                // 检查频率是否超过最大限制
+                if (target_freq_hz > MAX_FREQUENCY) {
+                    float max_speed_rads = hz_to_rads(MAX_FREQUENCY);
+                    snprintf(tx_buffer, BUFFER_SIZE, 
+                             "速度过高！最大速度: %.2f rad/s (%d Hz)，当前设置: %.2f rad/s (%lu Hz)\n", 
+                             max_speed_rads, MAX_FREQUENCY, speed_input, target_freq_hz);
+                    send_usb_feedback(tx_buffer);
+                    return;
+                }
+                
+                continuous_control.target_speed_rads = speed_input;
+                continuous_control.target_freq_hz = target_freq_hz;
+                continuous_control.speed_changed = true;
+                
+    
+                
+                snprintf(tx_buffer, BUFFER_SIZE, "连续模式设置目标速度: %.2f rad/s (%lu Hz)\n", 
+                         speed_input, target_freq_hz);
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "连续模式设置目标速度: %.2f rad/s (%lu Hz)", speed_input, target_freq_hz);
+            } else {
+                float max_speed_rads = hz_to_rads(MAX_FREQUENCY);
+                snprintf(tx_buffer, BUFFER_SIZE, "连续模式速度无效，范围: 0.1-%.1f rad/s\n", max_speed_rads);
+                send_usb_feedback(tx_buffer);
+            }
         } else {
-            send_usb_feedback("速度设置无效，范围: 100-10000 Hz\n");
+            // 开环/闭环模式：输入为Hz
+            uint32_t speed = (uint32_t)speed_input;
+            if (speed >= 100 && speed <= 32000) {
+                motor_config.uniform_speed_hz = speed;
+                float speed_rads = hz_to_rads(speed);
+                snprintf(tx_buffer, BUFFER_SIZE, "设置速度为: %lu Hz (%.2f rad/s)\n", speed, speed_rads);
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "设置速度为: %lu Hz (%.2f rad/s)", speed, speed_rads);
+            } else {
+                send_usb_feedback("速度设置无效，范围: 100-32000 Hz\n");
+            }
         }
     }
     else if (strcmp(cmd, "SET_STEPS") == 0) {
@@ -231,24 +318,63 @@ static void process_motor_command(const char* cmd, const char* params)
         }
     }
     else if (strcmp(cmd, "SET_DIR") == 0) {
+        uint8_t new_direction;
         if (strcmp(params, "CW") == 0) {
-            motor_config.direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE;
-            send_usb_feedback("设置方向为: 顺时针\n");
-            ESP_LOGI(TAG, "设置方向为顺时针");
+            new_direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE;
         } else if (strcmp(params, "CCW") == 0) {
-            motor_config.direction = STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE;
-            send_usb_feedback("设置方向为: 逆时针\n");
-            ESP_LOGI(TAG, "设置方向为逆时针");
+            new_direction = STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE;
         } else {
             send_usb_feedback("方向参数无效，使用: CW 或 CCW\n");
+            return;
+        }
+        
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            // 连续转动模式：动态切换方向
+            if (continuous_control.current_direction != new_direction) {
+                continuous_control.target_direction = new_direction;
+                continuous_control.direction_changed = true;
+                snprintf(tx_buffer, BUFFER_SIZE, "连续模式设置目标方向: %s (将通过减速-停止-加速切换)\n", 
+                         new_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针");
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "连续模式方向切换: %s", 
+                         new_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+            } else {
+                send_usb_feedback("连续模式已经是目标方向\n");
+            }
+        } else {
+            // 开环/闭环模式：直接设置
+            motor_config.direction = new_direction;
+            snprintf(tx_buffer, BUFFER_SIZE, "设置方向为: %s\n", 
+                     new_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针");
+            send_usb_feedback(tx_buffer);
+            ESP_LOGI(TAG, "设置方向为%s", 
+                     new_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针");
         }
     }
     else if (strcmp(cmd, "GET_STATUS") == 0) {
         // 获取当前驱动器状态
         int driver_enabled = gpio_get_level(STEP_MOTOR_GPIO_EN) == STEP_MOTOR_ENABLE_LEVEL;
         
+        // 获取当前控制模式字符串
+        const char* mode_str;
+        switch (motor_config.mode) {
+            case CONTROL_MODE_OPEN_LOOP:
+                mode_str = "开环控制";
+                break;
+            case CONTROL_MODE_CLOSED_LOOP:
+                mode_str = "闭环控制";
+                break;
+            case CONTROL_MODE_CONTINUOUS:
+                mode_str = "连续转动";
+                break;
+            default:
+                mode_str = "未知";
+                break;
+        }
+        
         snprintf(tx_buffer, BUFFER_SIZE, 
                 "=== 步进电机状态 ===\n"
+                "控制模式: %s\n"
                 "运行状态: %s\n"
                 "驱动器状态: %s\n"
                 "方向: %s\n"
@@ -259,6 +385,7 @@ static void process_motor_command(const char* cmd, const char* params)
                 "总完成步数: %lu\n"
                 "系统运行时间: %lld ms\n"
                 "===================\n",
+                mode_str,
                 motor_config.is_running ? "运行中" : "停止",
                 driver_enabled ? "启用" : "关闭",
                 motor_config.direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针",
@@ -268,6 +395,30 @@ static void process_motor_command(const char* cmd, const char* params)
                 motor_config.decel_steps,
                 motor_config.total_steps_done,
                 esp_timer_get_time() / 1000);
+        
+        // 连续转动模式的额外信息
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            snprintf(tx_buffer + strlen(tx_buffer), BUFFER_SIZE - strlen(tx_buffer),
+                    "\n=== 连续转动状态 ===\n"
+                    "当前速度: %.2f rad/s (%lu Hz)\n"
+                    "目标速度: %.2f rad/s (%lu Hz)\n"
+                    "当前方向: %s\n"
+                    "目标方向: %s\n"
+                    "加速度: %lu Hz/100ms\n"
+                    "减速度: %lu Hz/100ms\n"
+                    "速度调整中: %s\n"
+                    "方向切换中: %s\n"
+                    "====================\n",
+                    continuous_control.current_speed_rads, continuous_control.current_freq_hz,
+                    continuous_control.target_speed_rads, continuous_control.target_freq_hz,
+                    continuous_control.current_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针",
+                    continuous_control.target_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针",
+                    continuous_control.accel_step_hz,
+                    continuous_control.decel_step_hz,
+                    continuous_control.speed_changed ? "是" : "否",
+                    continuous_control.direction_changed ? "是" : "否");
+        }
+        
         send_usb_feedback(tx_buffer);
     }
     else if (strcmp(cmd, "RESET") == 0) {
@@ -288,19 +439,28 @@ static void process_motor_command(const char* cmd, const char* params)
             motor_config.mode = CONTROL_MODE_OPEN_LOOP;
             closed_loop.enabled = false;
             position_control.position_mode = false;
+            motor_config.continuous_mode = false;
             send_usb_feedback("切换到开环控制模式\n");
             ESP_LOGI(TAG, "切换到开环控制模式");
         } else if (strcmp(params, "CLOSED") == 0) {
             motor_config.mode = CONTROL_MODE_CLOSED_LOOP;
             closed_loop.enabled = true;
             position_control.position_mode = true;
+            motor_config.continuous_mode = false;
             // 初始化当前位置为目标位置，避免大误差
             closed_loop.target_position = closed_loop.current_position;
             position_control.target_position = position_control.current_position;
             send_usb_feedback("切换到闭环控制模式\n");
             ESP_LOGI(TAG, "切换到闭环控制模式");
+        } else if (strcmp(params, "CONTINUOUS") == 0) {
+            motor_config.mode = CONTROL_MODE_CONTINUOUS;
+            closed_loop.enabled = false;
+            position_control.position_mode = false;
+            motor_config.continuous_mode = true;
+            send_usb_feedback("切换到连续匀速转动模式\n");
+            ESP_LOGI(TAG, "切换到连续匀速转动模式");
         } else {
-            send_usb_feedback("控制模式参数无效，使用: OPEN 或 CLOSED\n");
+            send_usb_feedback("控制模式参数无效，使用: OPEN 或 CLOSED 或 CONTINUOUS\n");
         }
     }
     else if (strcmp(cmd, "MOVE_TO") == 0) {
@@ -408,6 +568,116 @@ static void process_motor_command(const char* cmd, const char* params)
                 position_control.kp, position_control.ki, position_control.kd);
         send_usb_feedback(tx_buffer);
     }
+    else if (strcmp(cmd, "GET_LIMITS") == 0) {
+        float max_continuous_speed = hz_to_rads(MAX_FREQUENCY);
+        snprintf(tx_buffer, BUFFER_SIZE, 
+                "=== 系统限制参数 ===\n"
+                "最大频率: %d Hz\n"
+                "连续模式最大速度: %.2f rad/s\n"
+                "每圈步数: %d 步\n"
+                "位置容差: %d 步\n"
+                "最大位置误差: %d 步\n"
+                "速度转换公式:\n"
+                "  rad/s = Hz × 2π / %d\n"
+                "  Hz = rad/s × %d / 2π\n"
+                "==================\n",
+                MAX_FREQUENCY,
+                max_continuous_speed,
+                STEPS_PER_REVOLUTION,
+                POSITION_TOLERANCE,
+                MAX_POSITION_ERROR,
+                STEPS_PER_REVOLUTION,
+                STEPS_PER_REVOLUTION);
+        send_usb_feedback(tx_buffer);
+    }
+    else if (strcmp(cmd, "START_CONTINUOUS") == 0) {
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            if (!motor_config.is_running) {
+                motor_config.is_running = true;
+                continuous_control.is_running = true;
+                
+                // 初始化连续转动参数
+                if (continuous_control.target_speed_rads == 0.0f) {
+                    float default_speed = hz_to_rads(motor_config.uniform_speed_hz);
+                    // 检查默认速度是否超过限制
+                    if (motor_config.uniform_speed_hz > MAX_FREQUENCY) {
+                        default_speed = hz_to_rads(MAX_FREQUENCY);
+                        motor_config.uniform_speed_hz = MAX_FREQUENCY;
+                    }
+                    continuous_control.target_speed_rads = default_speed;
+                }
+                continuous_control.target_freq_hz = rads_to_hz(continuous_control.target_speed_rads);
+                continuous_control.current_freq_hz = 0; // 从0开始加速
+                continuous_control.current_speed_rads = 0.0f;
+                continuous_control.target_direction = motor_config.direction;
+                continuous_control.current_direction = motor_config.direction;
+                continuous_control.speed_changed = true; // 触发初始加速
+                continuous_control.direction_changed = false;
+                
+    
+                
+                // 启用驱动器
+                gpio_set_level(STEP_MOTOR_GPIO_EN, STEP_MOTOR_ENABLE_LEVEL);
+                
+                snprintf(tx_buffer, BUFFER_SIZE, "连续转动模式启动: 目标速度 %.2f rad/s (%lu Hz), %s\n", 
+                         continuous_control.target_speed_rads, continuous_control.target_freq_hz,
+                         continuous_control.target_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针");
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "连续转动模式启动，加速参数: %lu Hz/100ms", continuous_control.accel_step_hz);
+            } else {
+                send_usb_feedback("连续转动模式已在运行中\n");
+                // 不要重新设置speed_changed，避免重复触发加速
+            }
+        } else {
+            send_usb_feedback("请先切换到连续转动模式 (SET_MODE CONTINUOUS)\n");
+        }
+    }
+    else if (strcmp(cmd, "STOP_CONTINUOUS") == 0) {
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            if (motor_config.is_running) {
+                motor_config.is_running = false;
+                continuous_control.is_running = false;
+                continuous_control.target_freq_hz = 0;
+                continuous_control.target_speed_rads = 0.0f;
+                continuous_control.speed_changed = true; // 触发减速停止
+                
+                snprintf(tx_buffer, BUFFER_SIZE, "连续转动模式停止指令已发送，正在减速停止...\n");
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "连续转动模式停止指令");
+            } else {
+                send_usb_feedback("连续转动模式已经停止\n");
+            }
+        } else {
+            send_usb_feedback("当前不在连续转动模式\n");
+        }
+    }
+    else if (strcmp(cmd, "SET_ACCEL") == 0) {
+        if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+            float accel_input = atof(params);
+            if (accel_input >= 0.1f && accel_input <= 20.0f) { // 0.1-20 rad/s²
+                uint32_t accel_hz = rads_to_hz(accel_input) / 10; // 转换为Hz/100ms
+                if (accel_hz < 50) accel_hz = 50; // 最小50Hz/100ms
+                
+                continuous_control.accel_step_hz = accel_hz;
+                continuous_control.decel_step_hz = accel_hz * 2; // 减速是加速的2倍
+                
+                // 计算加速时间估算
+                uint32_t target_freq = continuous_control.target_freq_hz;
+                float accel_time = target_freq > 0 ? (float)target_freq / (float)accel_hz * 0.1f : 0;
+                
+                snprintf(tx_buffer, BUFFER_SIZE, 
+                         "连续模式设置加速度: %.2f rad/s² (%lu Hz/100ms)\n"
+                         "预计加速时间: %.1f秒 (到达%.2f rad/s)\n", 
+                         accel_input, accel_hz, accel_time, continuous_control.target_speed_rads);
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "连续模式设置加速度: %.2f rad/s² (%lu Hz/100ms)", accel_input, accel_hz);
+            } else {
+                send_usb_feedback("加速度无效，范围: 0.1-20.0 rad/s²\n");
+            }
+        } else {
+            send_usb_feedback("请先切换到连续转动模式 (SET_MODE CONTINUOUS)\n");
+        }
+    }
     else {
         snprintf(tx_buffer, BUFFER_SIZE, "未知命令: %s\n", cmd);
         send_usb_feedback(tx_buffer);
@@ -492,9 +762,6 @@ static void open_loop_motor_task(void *arg)
     ESP_LOGI(TAG, "开环步进电机控制任务启动");
     motor_cmd_t cmd;
     
-    rmt_transmit_config_t tx_config = {
-        .loop_count = 0,
-    };
     gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
 
     while (1) {
@@ -505,6 +772,10 @@ static void open_loop_motor_task(void *arg)
         
         // 开环模式：传统的步数控制
         if (motor_config.mode == CONTROL_MODE_OPEN_LOOP && motor_config.is_running) {
+            rmt_transmit_config_t tx_config = {
+                .loop_count = 0,
+            };
+            
             ESP_LOGI(TAG, "开环执行: %lu 步, 速度: %lu Hz, 方向: %s", 
                      motor_config.uniform_steps, motor_config.uniform_speed_hz,
                      motor_config.direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
@@ -543,6 +814,110 @@ static void open_loop_motor_task(void *arg)
             gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
             send_usb_feedback("开环运动完成，电机停止，驱动器已关闭\n");
         }
+        // 连续转动模式：不限步数的匀速转动，支持平滑加减速
+        else if (motor_config.mode == CONTROL_MODE_CONTINUOUS && 
+                 (continuous_control.is_running || continuous_control.current_freq_hz > 0)) {
+            
+            // 连续转动模式下的持续控制循环
+            while (motor_config.mode == CONTROL_MODE_CONTINUOUS && 
+                   (continuous_control.is_running || continuous_control.current_freq_hz > 0)) {
+                
+                // 检查命令队列，但不要因为命令而中断加减速过程
+                if (xQueueReceive(cmd_queue, &cmd, pdMS_TO_TICKS(10)) == pdPASS) {
+                    process_motor_command(cmd.cmd, cmd.params);
+                    // 不要break，继续在循环中处理加减速
+                }
+                
+                // 持续处理加减速逻辑
+                if (continuous_control.speed_changed || continuous_control.direction_changed) {
+                    bool need_speed_update = false;
+                    
+                    // 处理方向切换：先减速到0，然后切换方向，再加速
+                    if (continuous_control.direction_changed && continuous_control.current_freq_hz > 0) {
+                        // 减速到0以切换方向
+                        if (continuous_control.current_freq_hz > continuous_control.decel_step_hz) {
+                            continuous_control.current_freq_hz -= continuous_control.decel_step_hz;
+                        } else {
+                            continuous_control.current_freq_hz = 0;
+                            // 切换方向
+                            continuous_control.current_direction = continuous_control.target_direction;
+                            continuous_control.direction_changed = false;
+                            ESP_LOGI(TAG, "方向切换完成: %s", 
+                                     continuous_control.current_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+                        }
+                        need_speed_update = true;
+                    } else {
+                        // 普通速度调整
+                        uint32_t target_freq = continuous_control.is_running ? continuous_control.target_freq_hz : 0;
+                        
+                        if (continuous_control.current_freq_hz < target_freq) {
+                            // 加速
+                            uint32_t speed_diff = target_freq - continuous_control.current_freq_hz;
+                            if (speed_diff > continuous_control.accel_step_hz) {
+                                continuous_control.current_freq_hz += continuous_control.accel_step_hz;
+                            } else {
+                                continuous_control.current_freq_hz = target_freq;
+                                continuous_control.speed_changed = false;
+                                ESP_LOGI(TAG, "加速完成，到达目标速度: %.2f rad/s (%lu Hz)", 
+                                         continuous_control.target_speed_rads, continuous_control.current_freq_hz);
+                            }
+                            need_speed_update = true;
+                        } else if (continuous_control.current_freq_hz > target_freq) {
+                            // 减速
+                            uint32_t speed_diff = continuous_control.current_freq_hz - target_freq;
+                            if (speed_diff > continuous_control.decel_step_hz) {
+                                continuous_control.current_freq_hz -= continuous_control.decel_step_hz;
+                            } else {
+                                continuous_control.current_freq_hz = target_freq;
+                                continuous_control.speed_changed = false;
+                                if (target_freq == 0) {
+                                    ESP_LOGI(TAG, "减速完成，电机停止");
+                                } else {
+                                    ESP_LOGI(TAG, "减速完成，到达目标速度: %.2f rad/s (%lu Hz)", 
+                                             continuous_control.target_speed_rads, continuous_control.current_freq_hz);
+                                }
+                            }
+                            need_speed_update = true;
+                        }
+                    }
+                    
+                    // 更新当前速度并重启RMT
+                    if (need_speed_update) {
+                        continuous_control.current_speed_rads = hz_to_rads(continuous_control.current_freq_hz);
+                        
+                        // 停止当前传输并重新启动
+                        rmt_disable(motor_chan);
+                        rmt_enable(motor_chan);
+                        
+                        if (continuous_control.current_freq_hz > 0) {
+                            // 设置方向
+                            gpio_set_level(STEP_MOTOR_GPIO_DIR, continuous_control.current_direction);
+                            
+                            // 启动新的频率输出
+                            rmt_transmit_config_t tx_config = { .loop_count = -1 };
+                            ESP_ERROR_CHECK(rmt_transmit(motor_chan, uniform_motor_encoder, 
+                                           &continuous_control.current_freq_hz, sizeof(continuous_control.current_freq_hz), &tx_config));
+                            
+                            ESP_LOGI(TAG, "连续转动更新: %.2f rad/s (%lu Hz), %s", 
+                                     continuous_control.current_speed_rads, continuous_control.current_freq_hz,
+                                     continuous_control.current_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+                        } else {
+                            // 完全停止
+                            gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
+                            send_usb_feedback("连续转动已停止，驱动器已关闭\n");
+                            ESP_LOGI(TAG, "连续转动完全停止");
+                        }
+                    }
+                }
+                
+                // 更新步数统计（估算值）
+                if (continuous_control.current_freq_hz > 0) {
+                    motor_config.total_steps_done += continuous_control.current_freq_hz / 10; // 每100ms增加频率/10的步数
+                }
+                
+                vTaskDelay(pdMS_TO_TICKS(100)); // 100ms调整周期
+            }
+        }
         
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -571,15 +946,21 @@ static void init_usb_serial(void)
     const char *init_msg = "\n=== ESP32 简化闭环步进电机控制系统 ===\n"
                           "简化特点: 直接PID频率控制，无复杂移动规划\n"
                           "模式控制:\n"
-                          "  SET_MODE <OPEN/CLOSED> - 切换开环/闭环模式\n"
+                          "  SET_MODE <OPEN/CLOSED/CONTINUOUS> - 切换开环/闭环/连续转动模式\n"
                           "开环控制命令:\n"
                           "  START                - 开始运行步进电机\n"
                           "  STOP                 - 停止步进电机\n"
-                          "  SET_SPEED <频率>     - 设置匀速频率 (100-10000 Hz)\n"
-                          "  SET_STEPS <步数>     - 设置匀速步数 (1-50000)\n"
+                          "  SET_SPEED <频率>     - 设置匀速频率 (100-32000 Hz)\n"
+                          "  SET_STEPS <步数>     - 设置匀速步数 (1-640000)\n"
                           "  SET_DIR <方向>       - 设置方向 (CW/CCW)\n"
+                          "连续转动控制命令 (不使用编码器，支持动态调整):\n"
+                          "  START_CONTINUOUS     - 开始连续匀速转动\n"
+                          "  STOP_CONTINUOUS      - 停止连续转动 (平滑减速)\n"
+                          "  SET_SPEED <速度>     - 设置转动速度 (0.1-50.0 rad/s，动态调整)\n"
+                          "  SET_DIR <方向>       - 设置转动方向 (CW/CCW，平滑切换)\n"
+                          "  SET_ACCEL <加速度>   - 设置加减速参数 (0.1-20.0 rad/s²)\n"
                           "简化闭环控制命令:\n"
-                          "  MOVE_TO <角度>       - 直接PID控制到目标角度 (-3600 到 3600°)\n"
+                          "  MOVE_TO <角度>       - 直接PID控制到目标角度 \n"
                           "  ZERO_POS             - 将当前位置设为零位 (快速校准)\n"
                           "  SET_CURRENT_POS <角度> - 设置当前位置校准\n"
                           "  SET_PID <Kp> <Ki> <Kd> - 设置PID参数 (Kp影响响应速度)\n"
@@ -587,10 +968,16 @@ static void init_usb_serial(void)
                           "  READ_POS             - 读取当前位置\n"
                           "  GET_STATUS           - 获取系统状态\n"
                           "  GET_POS_STATUS       - 获取位置控制状态\n"
+                          "  GET_LIMITS           - 查看系统限制参数\n"
                           "  RESET                - 重置计数器和位置\n"
                           "工作原理: 位置误差 -> PID计算 -> 输出频率 -> 连续脉冲\n"
-                          "示例: SET_MODE CLOSED -> ZERO_POS -> MOVE_TO 180\n"
+                          "使用示例:\n"
+                          "  开环模式: SET_MODE OPEN -> SET_SPEED 2000 -> SET_DIR CW -> START\n"
+                          "  连续模式: SET_MODE CONTINUOUS -> SET_SPEED 5.0 -> START_CONTINUOUS\n"
+                          "  动态调整: (运行中) SET_SPEED 10.0 或 SET_DIR CCW\n"
+                          "  闭环模式: SET_MODE CLOSED -> ZERO_POS -> MOVE_TO 180\n"
                           "建议PID: Kp=2~10, Ki=0, Kd=0 (纯P控制)\n"
+                          "速度单位说明: 连续模式使用 rad/s，其他模式使用 Hz\n"
                           "=====================================\n\n";
     
     send_usb_feedback(init_msg);
