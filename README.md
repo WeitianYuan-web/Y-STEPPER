@@ -1,79 +1,281 @@
-| Supported Targets | ESP32-C6 | ESP32-H2 | ESP32-P4 | ESP32-S3 |
-| ----------------- | -------- | -------- | -------- | -------- |
+# ESP32 简化闭环步进电机控制系统
 
-# RMT Based Stepper Motor Smooth Controller
+一个基于ESP32的高性能步进电机控制系统，支持开环、闭环和连续转动三种控制模式，具有实时位置反馈和动态速度调整功能。
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+## 🚀 项目特色
 
-One RMT TX channel can use different encoders in sequence, which is useful to generate waveforms that have obvious multiple stages.
+- **三种控制模式**：开环控制、闭环位置控制、连续匀速转动
+- **实时位置反馈**：集成MT6701磁编码器，精确位置检测
+- **简化PID控制**：直接频率输出，响应快速，易于调试
+- **动态参数调整**：运行中可实时调整速度、方向、PID参数
+- **USB串口通信**：便捷的命令行控制界面
+- **平滑加减速**：支持可配置的加速度参数，运行平稳
+- **方向智能控制**：速度正负值直接控制转动方向
 
-This example shows how to drive a stepper motor with a **STEP/DIR** interfaced controller (e.g. [DRV8825](https://www.ti.com/lit/ds/symlink/drv8825.pdf)) in a [smooth](https://en.wikipedia.org/wiki/Smoothstep) way. To smoothly drive a stepper motor, there're three phases: **Acceleration**, **Uniform** and **Deceleration**. Accordingly, this example implements two encoders so that RMT channel can generate the waveforms with different characteristics:
+## 📋 系统要求
 
-* `curve_encoder` is to encode the **Acceleration** and **Deceleration** phase
-* `uniform_encoder` is to encode the ***Uniform** phase
+### 硬件要求
 
-## How to Use Example
+- **主控制器**：ESP32开发板
+- **步进电机驱动器**：DRV8825或类似驱动器
+- **步进电机**：NEMA17或其他42步进电机
+- **位置传感器**：MT6701磁编码器（闭环模式需要）
+- **磁铁**：径向磁化磁铁（配合MT6701使用）
 
-### Hardware Required
-
-* A development board with any supported Espressif SOC chip (see `Supported Targets` table above)
-* A USB cable for Power supply and programming
-* A two-phase four-wire stepper motor
-* A DRV8825 stepper motor controller
-
-Connection :
-
-```
-+---------------------------+             +--------------------+      +--------------+
-|          ESP Board        |             |       DRV8825      |      |    4-wire    |
-|                       GND +-------------+ GND                |      |     Step     |
-|                           |             |                    |      |     Motor    |
-|                       3V3 +-------------+ VDD             A+ +------+ A+           |
-|                           |             |                    |      |              |
-|       STEP_MOTOR_GPIO_DIR +------------>+ DIR             A- +------+ A-           |
-|                           |             |                    |      |              |
-|      STEP_MOTOR_GPIO_STEP +------------>+ STEP            B- +------+ B-           |
-|                           |             |                    |      |              |
-|                           |      3V3----+ nSLEEP          B+ +------+ B+           |
-|                           |             |                    |      +--------------+
-|                           |      3V3----+ nRST            VM +-------------------+
-|                           |             |                    |                   |
-|                           |  3V3|GND----+ M2             GND +----------+        |
-|                           |             |                    |          |        |
-|                           |  3V3|GND----+ M1                 |          |        |
-|                           |             |                    |          |        |
-|                           |  3V3|GND----+ M0                 |      +---+--------+-----+
-|                           |             |                    |      |  GND     +12V    |
-|        STEP_MOTOR_GPIO_EN +------------>+ nEN                |      |   POWER SUPPLY   |
-+---------------------------+             +--------------------+      +------------------+
-```
-
-The GPIO number used in this example can be changed according to your board, by the macro `STEP_MOTOR_GPIO_EN`, `STEP_MOTOR_GPIO_DIR` and `STEP_MOTOR_GPIO_STEP` defined in the [source file](main/stepper_motor_example_main.c).
-
-### Build and Flash
-
-Run `idf.py -p PORT flash monitor` to build, flash and monitor the project.
-
-(To exit the serial monitor, type ``Ctrl-]``.)
-
-See the [Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
-
-
-## Example Output
+### 引脚连接
 
 ```
-I (0) cpu_start: Starting scheduler on APP CPU.
-I (325) example: Initialize EN + DIR GPIO
-I (325) gpio: GPIO[16]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0
-I (335) gpio: GPIO[17]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0
-I (345) example: Create RMT TX channel
-I (365) example: Set spin direction
-I (365) example: Enable step motor
-I (375) example: Create motor encoders
-I (405) example: Start RMT channel
-I (405) example: Spin motor for 6000 steps: 500 accel + 5000 uniform + 500 decel
+ESP32引脚    连接对象        说明
+GPIO4       步进脉冲        STEP信号
+GPIO5       方向控制        DIR信号  
+GPIO10      驱动器使能      EN信号（低电平有效）
+GPIO8       I2C数据线       SDA（MT6701）
+GPIO9       I2C时钟线       SCL（MT6701）
 ```
 
-## Troubleshooting
+### 软件要求
 
-For any technical queries, please open an [issue] (https://github.com/espressif/esp-idf/issues) on GitHub. We will get back to you soon.
+- ESP-IDF v5.0+
+- CMake构建系统
+- USB串口驱动
+
+## ⚡ 快速开始
+
+### 1. 克隆项目
+
+```bash
+git clone <项目地址>
+cd stepper_test
+```
+
+### 2. 配置环境
+
+```bash
+# 设置ESP-IDF环境
+. $HOME/esp/esp-idf/export.sh
+
+# 配置项目
+idf.py menuconfig
+```
+
+### 3. 编译烧录
+
+```bash
+# 编译项目
+idf.py build
+
+# 烧录到ESP32
+idf.py flash
+
+# 监控串口输出
+idf.py monitor
+```
+
+### 4. 连接硬件
+
+按照引脚连接表连接硬件，确保：
+- 步进电机正确连接到驱动器
+- MT6701传感器正确连接到I2C总线
+- 磁铁安装在电机轴上，与传感器对齐
+
+## 🎯 控制模式详解
+
+### 开环控制模式
+- **特点**：传统步数控制，无位置反馈
+- **适用**：简单定步长运动，成本敏感应用
+- **参数**：步数、速度、加减速曲线
+
+### 闭环控制模式  
+- **特点**：基于位置传感器的PID控制
+- **适用**：精确位置控制，抗干扰能力强
+- **参数**：目标角度、PID参数、最大频率
+
+### 连续转动模式
+- **特点**：无限制匀速转动，支持动态调整
+- **适用**：风扇、泵等连续运转设备
+- **参数**：转速(rad/s)、加减速度、方向
+
+## 📝 命令参考
+
+### 模式控制
+```
+SET_MODE <模式>        # 切换控制模式
+  OPEN                 # 开环控制模式
+  CLOSED              # 闭环控制模式  
+  CONTINUOUS          # 连续转动模式
+```
+
+### 开环控制命令
+```
+START                 # 开始运行步进电机
+STOP                  # 停止步进电机
+SET_SPEED <频率>      # 设置匀速频率 (100-10000 Hz)
+SET_STEPS <步数>      # 设置匀速步数 (1-640000)
+SET_DIR <方向>        # 设置方向 (CW/CCW)
+```
+
+### 连续转动控制命令
+```
+START_CONTINUOUS      # 开始连续匀速转动
+STOP_CONTINUOUS       # 停止连续转动 (平滑减速)
+SET_SPEED <速度>      # 设置转动速度 (±0.1到±50.0 rad/s)
+                      # 正数=正转(CW)，负数=反转(CCW)
+SET_ACCEL <加速度>    # 设置加减速参数 (0.1-20.0 rad/s²)
+```
+
+### 闭环控制命令
+```
+MOVE_TO <角度>        # 移动到目标角度 (-3600到3600°)
+ZERO_POS              # 将当前位置设为零位
+SET_CURRENT_POS <角度> # 设置当前位置校准
+SET_PID <Kp> <Ki> <Kd> # 设置PID参数
+```
+
+### 通用命令
+```
+READ_POS              # 读取当前位置
+GET_STATUS            # 获取系统状态
+GET_POS_STATUS        # 获取位置控制状态
+GET_LIMITS            # 查看系统限制参数
+RESET                 # 重置计数器和位置
+```
+
+## 💡 使用示例
+
+### 示例1：开环模式基本使用
+```
+SET_MODE OPEN
+SET_SPEED 2000
+SET_STEPS 6400
+SET_DIR CW
+START
+```
+
+### 示例2：连续转动模式
+```
+SET_MODE CONTINUOUS
+SET_SPEED 5.0          # 正转5.0 rad/s
+START_CONTINUOUS
+
+# 运行中动态调整
+SET_SPEED -8.0         # 切换到反转8.0 rad/s
+SET_SPEED 0.5          # 切换到正转0.5 rad/s
+STOP_CONTINUOUS        # 平滑停止
+```
+
+### 示例3：闭环位置控制
+```
+SET_MODE CLOSED
+ZERO_POS               # 当前位置设为0°
+SET_PID 5.0 0 0        # 设置PID参数
+MOVE_TO 180            # 移动到180°
+MOVE_TO -90            # 移动到-90°
+```
+
+### 示例4：PID参数调优
+```
+SET_MODE CLOSED
+SET_PID 2.0 0 0        # 保守参数，响应较慢
+MOVE_TO 90
+
+SET_PID 10.0 0 0       # 激进参数，响应快速
+MOVE_TO 180
+
+SET_PID 5.0 2.0 0      # 加入积分项，消除稳态误差
+MOVE_TO 270
+```
+
+## ⚙️ 系统配置
+
+### 重要参数配置
+```c
+#define STEPS_PER_REVOLUTION 6400   // 每圈步数（根据细分设置）
+#define MAX_FREQUENCY        8000   // 最大频率限制
+#define POSITION_TOLERANCE   10     // 位置容差（步数）
+#define I2C_MASTER_FREQ_HZ   800000 // I2C频率
+```
+
+### PID参数建议
+- **保守设置**：Kp=2-5, Ki=0, Kd=0
+- **标准设置**：Kp=5-10, Ki=0-2, Kd=0
+- **激进设置**：Kp=10-20, Ki=2-5, Kd=0-1
+
+### 速度与频率转换
+```
+频率(Hz) = 速度(rad/s) × 步数/圈 ÷ (2π)
+速度(rad/s) = 频率(Hz) × 2π ÷ 步数/圈
+```
+
+## 🔧 故障排除
+
+### 常见问题
+
+**Q: 电机不转动**
+- 检查驱动器接线和供电
+- 确认EN引脚电平正确（DRV8825低电平有效）
+- 检查步进脉冲频率是否过低
+
+**Q: 位置不准确**  
+- 校准MT6701传感器安装位置
+- 检查磁铁与传感器的距离和对齐
+- 调整PID参数，特别是Kp值
+
+**Q: 运行时抖动**
+- 降低PID参数中的Kp值
+- 检查机械连接是否紧固
+- 确认供电稳定性
+
+**Q: 连续模式换向失败**
+- 使用速度正负值控制方向（推荐）
+- 检查加减速参数设置
+- 确认目标速度在允许范围内
+
+### 调试技巧
+
+1. **查看实时状态**
+   ```
+   GET_STATUS          # 查看整体状态
+   GET_POS_STATUS      # 查看位置信息
+   ```
+
+2. **逐步调试**
+   - 先测试开环模式确认硬件正常
+   - 再测试位置传感器读取
+   - 最后调试闭环控制参数
+
+3. **参数优化**
+   - 从保守PID参数开始
+   - 逐步增加Kp提高响应速度
+   - 必要时添加Ki消除稳态误差
+
+## 📊 技术规格
+
+- **控制精度**：±10步（可配置）
+- **最大转速**：50 rad/s (约480 RPM @ 6400步/圈)
+- **位置分辨率**：14位 (16384 counts/圈)
+- **控制频率**：50Hz位置环，10Hz速度环
+- **通信接口**：USB串口 (115200波特率)
+- **工作电压**：3.3V (ESP32)，驱动器电压另配
+
+## 🤝 贡献指南
+
+欢迎提交问题报告和功能建议！
+
+1. Fork项目
+2. 创建功能分支 (`git checkout -b feature/AmazingFeature`)
+3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
+4. 推送到分支 (`git push origin feature/AmazingFeature`)
+5. 开启Pull Request
+
+## 📄 许可证
+
+本项目采用MIT许可证 - 详见 [LICENSE](LICENSE) 文件
+
+## 🙏 致谢
+
+- ESP-IDF框架
+- MT6701传感器驱动
+- 社区贡献者们
+
+---
+**注意**：使用本系统前请确保了解步进电机和驱动器的安全操作规范。

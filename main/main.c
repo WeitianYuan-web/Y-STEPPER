@@ -17,8 +17,13 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
+#include "esp_now.h"
+#include "esp_netif.h"
+#include "nvs_flash.h"
 #include "stepper_motor_encoder.h"
 #include "mt6701.h"
+#include "espnow_protocol.h"
 
 ///////////////////////////////Change the following configurations according to your board//////////////////////////////
 #define STEP_MOTOR_GPIO_EN       10
@@ -39,13 +44,24 @@
 #define I2C_MASTER_SDA_IO    8      // SDA引脚
 #define I2C_MASTER_FREQ_HZ   800000 // I2C频率
 
+// ESP-NOW通信配置
+#define ESPNOW_WIFI_MODE     WIFI_MODE_STA
+#define ESPNOW_WIFI_IF       ESP_IF_WIFI_STA
+#define ESPNOW_CHANNEL       1
+#define FEEDBACK_RATE_HZ     20     // 反馈频率 20Hz
+
+// 控制端MAC地址
+static uint8_t controller_mac[6] = {0xec, 0x62, 0x60, 0xfe, 0x16, 0x3c};  // 控制端MAC地址ec:62:60:fe:16:3c
+
+
+
 // 位置控制相关定义
 #define STEPS_PER_REVOLUTION 6400   // 每圈步数（根据细分设置）
 #define POSITION_TOLERANCE   10     // 位置容差（步数）
 #define MAX_POSITION_ERROR   6400000   // 最大位置误差（步数）
 #define MAX_SINGLE_MOVE      800    // 单次最大移动步数
 #define MAX_FREQUENCY        32000   // 最大频率
-#define MAX_POSITION_FREQUENCY 5000   // 最大位置闭环频率
+#define MAX_POSITION_FREQUENCY 10000   // 最大位置闭环频率
 
 // 闭环控制模式
 typedef enum {
@@ -130,10 +146,25 @@ static TaskHandle_t usb_rx_task_handle = NULL;
 static TaskHandle_t usb_tx_task_handle = NULL;
 static TaskHandle_t motor_control_task_handle = NULL;
 static TaskHandle_t position_task_handle = NULL;
+static TaskHandle_t espnow_feedback_task_handle = NULL;
 static QueueHandle_t cmd_queue = NULL;
 
 static char rx_buffer[BUFFER_SIZE];
 static char tx_buffer[BUFFER_SIZE];
+
+// ESP-NOW相关变量
+static bool espnow_initialized = false;
+static QueueHandle_t espnow_control_queue = NULL;
+
+// 编码器速度计算相关变量
+static float encoder_speed_filtered = 0.0f;     // 滤波后的编码器速度
+static float last_encoder_position_rad = 0.0f;  // 上次编码器位置 (弧度)
+static int64_t last_speed_calc_time = 0;        // 上次速度计算时间
+static float speed_filter_alpha = 0.3f;         // 低通滤波系数 (0-1, 越小越平滑)
+
+// 位置锁定控制变量
+static bool position_hold_enabled = false;      // 当前位置锁定状态
+static bool last_position_hold_request = false; // 上次位置锁定请求
 
 static rmt_channel_handle_t motor_chan = NULL;
 static rmt_encoder_handle_t accel_motor_encoder = NULL;
@@ -146,7 +177,7 @@ static mt6701_t angle_sensor;
 
 static stepper_motor_config_t motor_config = {
     .accel_steps = 500,
-    .uniform_steps = 5000,
+    .uniform_steps = 11000,
     .decel_steps = 500,
     .uniform_speed_hz = 2000,
     .start_freq_hz = 1000,
@@ -219,6 +250,322 @@ static uint32_t rads_to_hz(float speed_rads)
     return (uint32_t)(speed_rads * (float)STEPS_PER_REVOLUTION / (2.0f * M_PI));
 }
 
+/**
+ * @brief 步数转换为弧度
+ */
+static float steps_to_rads(int32_t steps)
+{
+    return (float)steps * 2.0f * M_PI / (float)STEPS_PER_REVOLUTION;
+}
+
+/**
+ * @brief 弧度转换为步数
+ */
+static int32_t rads_to_steps(float rads)
+{
+    return (int32_t)(rads * (float)STEPS_PER_REVOLUTION / (2.0f * M_PI));
+}
+
+/**
+ * @brief ESP-NOW接收回调函数
+ */
+static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len)
+{
+    if (len == sizeof(espnow_control_cmd_t)) {
+        espnow_control_cmd_t cmd;
+        memcpy(&cmd, data, sizeof(cmd));
+        
+        // 发送到控制命令队列
+        if (espnow_control_queue != NULL) {
+            if (xQueueSend(espnow_control_queue, &cmd, 0) != pdPASS) {
+                ESP_LOGW(TAG, "ESP-NOW控制队列满，丢弃命令");
+            }
+        }
+        
+        ESP_LOGI(TAG, "接收ESP-NOW控制命令: 模式=%d, 连续速度=%.2f, 目标角度=%.2f, 最大速度=%.2f", 
+                 cmd.mode, cmd.continuous_speed_rads, cmd.target_angle_rad, cmd.max_speed_rads);
+    } else {
+        ESP_LOGW(TAG, "ESP-NOW接收数据长度错误: %d, 期望: %d", len, sizeof(espnow_control_cmd_t));
+    }
+}
+
+/**
+ * @brief ESP-NOW发送回调函数
+ */
+static void espnow_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status)
+{
+    if (status != ESP_NOW_SEND_SUCCESS) {
+        ESP_LOGW(TAG, "ESP-NOW发送失败");
+    }
+}
+
+/**
+ * @brief 初始化ESP-NOW
+ */
+static esp_err_t init_espnow(void)
+{
+    ESP_LOGI(TAG, "初始化ESP-NOW...");
+    
+    // 初始化NVS
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+    
+    // 初始化网络接口
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    
+    // 初始化WiFi
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(ESPNOW_WIFI_MODE));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
+    
+    // 初始化ESP-NOW
+    ESP_ERROR_CHECK(esp_now_init());
+    ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb));
+    ESP_ERROR_CHECK(esp_now_register_send_cb(espnow_send_cb));
+    
+    // 添加控制端MAC地址
+    esp_now_peer_info_t peer;
+    memset(&peer, 0, sizeof(esp_now_peer_info_t));
+    peer.channel = ESPNOW_CHANNEL;
+    peer.ifidx = ESPNOW_WIFI_IF;
+    peer.encrypt = false;
+    memcpy(peer.peer_addr, controller_mac, 6);
+    ESP_ERROR_CHECK(esp_now_add_peer(&peer));
+    
+    // 创建控制命令队列
+    espnow_control_queue = xQueueCreate(5, sizeof(espnow_control_cmd_t));
+    if (espnow_control_queue == NULL) {
+        ESP_LOGE(TAG, "创建ESP-NOW控制队列失败");
+        return ESP_FAIL;
+    }
+    
+    espnow_initialized = true;
+    ESP_LOGI(TAG, "ESP-NOW初始化完成");
+    return ESP_OK;
+}
+
+/**
+ * @brief 发送ESP-NOW反馈数据
+ */
+static esp_err_t send_espnow_feedback(const espnow_feedback_t *feedback)
+{
+    if (!espnow_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    esp_err_t ret = esp_now_send(controller_mac, (uint8_t*)feedback, sizeof(espnow_feedback_t));
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "ESP-NOW发送反馈失败: %s", esp_err_to_name(ret));
+    }
+    
+    return ret;
+}
+
+/**
+ * @brief 计算编码器速度（带低通滤波）
+ */
+static void calculate_encoder_speed(float current_position_rad)
+{
+    int64_t current_time = esp_timer_get_time();
+    
+    if (last_speed_calc_time > 0) {
+        float dt = (current_time - last_speed_calc_time) / 1000000.0f; // 转换为秒
+        
+        if (dt > 0.001f) { // 避免除零，最小时间间隔1ms
+            float raw_speed = (current_position_rad - last_encoder_position_rad) / dt;
+            
+            // 低通滤波: filtered = α * raw + (1-α) * filtered_prev
+            encoder_speed_filtered = speed_filter_alpha * raw_speed + 
+                                   (1.0f - speed_filter_alpha) * encoder_speed_filtered;
+        }
+    }
+    
+    last_encoder_position_rad = current_position_rad;
+    last_speed_calc_time = current_time;
+}
+
+/**
+ * @brief 处理ESP-NOW控制命令
+ */
+static void process_espnow_command(const espnow_control_cmd_t *cmd)
+{
+    ESP_LOGI(TAG, "处理ESP-NOW命令: 模式=%d", cmd->mode);
+    
+    switch (cmd->mode) {
+        case CONTROL_MODE_OPEN_LOOP:
+            // 切换到开环模式
+            motor_config.mode = CONTROL_MODE_OPEN_LOOP;
+            closed_loop.enabled = false;
+            position_control.position_mode = false;
+            motor_config.continuous_mode = false;
+            
+            // 计算相对移动步数
+            if (fabs(cmd->target_angle_rad) > 0.001f) { // 最小移动角度限制
+                uint32_t move_steps = (uint32_t)fabs(rads_to_steps(cmd->target_angle_rad));
+                
+                // 限制单次移动步数
+                if (move_steps > 320000) { // 50圈限制
+                    move_steps = 320000;
+                    ESP_LOGW(TAG, "ESP-NOW开环移动步数超限，限制为320000步");
+                }
+                
+                // 设置运动参数
+                motor_config.uniform_steps = move_steps;
+                
+                // 设置位置锁定状态
+                position_hold_enabled = cmd->hold_position;
+                last_position_hold_request = cmd->hold_position;
+                
+                // 设置速度
+                if (cmd->max_speed_rads > 0.1f) {
+                    uint32_t speed_hz = rads_to_hz(cmd->max_speed_rads);
+                    if (speed_hz < 100) speed_hz = 100;
+                    if (speed_hz > MAX_FREQUENCY) speed_hz = MAX_FREQUENCY;
+                    motor_config.uniform_speed_hz = speed_hz;
+                } else {
+                    motor_config.uniform_speed_hz = 2000; // 默认速度
+                }
+                
+                // 根据目标角度正负确定方向
+                if (cmd->target_angle_rad > 0) {
+                    motor_config.direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE;
+                } else {
+                    motor_config.direction = STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE;
+                }
+                
+                // 启动开环运动
+                if (!motor_config.is_running) {
+                    motor_config.is_running = true;
+                    // 启用驱动器
+                    gpio_set_level(STEP_MOTOR_GPIO_EN, STEP_MOTOR_ENABLE_LEVEL);
+                    
+                    ESP_LOGI(TAG, "ESP-NOW开环模式启动: 移动%.2f° (%lu步), 速度%.2f rad/s (%lu Hz), 方向%s", 
+                             cmd->target_angle_rad * 180.0f / M_PI, move_steps,
+                             cmd->max_speed_rads, motor_config.uniform_speed_hz,
+                             motor_config.direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+                } else {
+                    ESP_LOGW(TAG, "ESP-NOW开环模式: 电机正在运行，忽略新命令");
+                }
+            } else {
+                ESP_LOGW(TAG, "ESP-NOW开环模式: 移动角度过小，忽略命令");
+            }
+            break;
+            
+        case CONTROL_MODE_CLOSED_LOOP:
+            // 切换到闭环模式
+            motor_config.mode = CONTROL_MODE_CLOSED_LOOP;
+            closed_loop.enabled = true;
+            position_control.position_mode = true;
+            motor_config.continuous_mode = false;
+            
+            // 设置目标位置 (弧度转角度)
+            position_control.target_angle = cmd->target_angle_rad * 180.0f / M_PI;
+            int32_t target_pos = rads_to_steps(cmd->target_angle_rad);
+            position_control.target_position = target_pos;
+            closed_loop.target_position = target_pos;
+            
+            // 设置最大速度
+            if (cmd->max_speed_rads > 0.1f) {
+                uint32_t max_freq = rads_to_hz(cmd->max_speed_rads);
+                if (max_freq > MAX_POSITION_FREQUENCY) {
+                    max_freq = MAX_POSITION_FREQUENCY;
+                }
+                position_control.max_frequency = max_freq;
+            }
+            
+            // 设置位置锁定状态
+            position_hold_enabled = cmd->hold_position;
+            last_position_hold_request = cmd->hold_position;
+            
+            // 重置控制状态
+            closed_loop.position_reached = false;
+            position_control.position_reached = false;
+            position_control.last_error = 0.0f;
+            position_control.last_last_error = 0.0f;
+            
+            ESP_LOGI(TAG, "ESP-NOW闭环模式: 目标=%.2f° (%.4f rad), 最大速度=%.2f rad/s", 
+                     position_control.target_angle, cmd->target_angle_rad, cmd->max_speed_rads);
+            break;
+            
+        case CONTROL_MODE_CONTINUOUS:
+            // 切换到连续转动模式
+            motor_config.mode = CONTROL_MODE_CONTINUOUS;
+            closed_loop.enabled = false;
+            position_control.position_mode = false;
+            motor_config.continuous_mode = true;
+            
+            // 设置连续转动速度
+            float max_speed_rads = hz_to_rads(MAX_FREQUENCY);
+            if (fabs(cmd->continuous_speed_rads) <= max_speed_rads) {
+                continuous_control.target_speed_rads = cmd->continuous_speed_rads;
+                continuous_control.target_freq_hz = rads_to_hz(fabs(cmd->continuous_speed_rads));
+                
+                // 根据速度正负确定方向
+                if (cmd->continuous_speed_rads >= 0) {
+                    continuous_control.target_direction = STEP_MOTOR_SPIN_DIR_CLOCKWISE;
+                } else {
+                    continuous_control.target_direction = STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE;
+                }
+                
+                // 检查是否需要切换方向
+                bool direction_will_change = (continuous_control.current_direction != continuous_control.target_direction && 
+                                            continuous_control.current_freq_hz > 0);
+                
+                continuous_control.speed_changed = true;
+                if (direction_will_change) {
+                    continuous_control.direction_changed = true;
+                }
+                
+                // 处理启动和停止逻辑
+                if (fabs(cmd->continuous_speed_rads) > 0.01f) {
+                    // 启动或更新连续转动
+                    if (!motor_config.is_running) {
+                        // 首次启动
+                        motor_config.is_running = true;
+                        continuous_control.is_running = true;
+                        continuous_control.current_freq_hz = 0; // 从0开始加速
+                        continuous_control.current_speed_rads = 0.0f;
+                        continuous_control.current_direction = continuous_control.target_direction;
+                        
+                        // 启用驱动器
+                        gpio_set_level(STEP_MOTOR_GPIO_EN, STEP_MOTOR_ENABLE_LEVEL);
+                        ESP_LOGI(TAG, "ESP-NOW连续模式启动: 速度=%.2f rad/s, 方向=%s", 
+                                 cmd->continuous_speed_rads,
+                                 continuous_control.target_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+                    } else {
+                        // 运行中更新速度
+                        continuous_control.is_running = true;
+                        ESP_LOGI(TAG, "ESP-NOW连续模式更新: 速度=%.2f rad/s, 方向=%s", 
+                                 cmd->continuous_speed_rads,
+                                 continuous_control.target_direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "CW" : "CCW");
+                    }
+                } else {
+                    // 停止连续转动 (速度为0或接近0)
+                    continuous_control.is_running = false;
+                    continuous_control.target_freq_hz = 0;
+                    continuous_control.target_speed_rads = 0.0f;
+                    continuous_control.speed_changed = true; // 触发减速停止
+                    ESP_LOGI(TAG, "ESP-NOW连续模式停止指令");
+                }
+            } else {
+                ESP_LOGW(TAG, "ESP-NOW连续模式速度超限: %.2f rad/s, 最大: ±%.2f rad/s", 
+                         cmd->continuous_speed_rads, max_speed_rads);
+            }
+            break;
+            
+        default:
+            ESP_LOGW(TAG, "ESP-NOW未知控制模式: %d", cmd->mode);
+            break;
+    }
+}
 
 /**
  * @brief 发送USB反馈消息
@@ -383,6 +730,7 @@ static void process_motor_command(const char* cmd, const char* params)
                 "控制模式: %s\n"
                 "运行状态: %s\n"
                 "驱动器状态: %s\n"
+                "位置锁定: %s\n"
                 "方向: %s\n"
                 "匀速频率: %lu Hz\n"
                 "加速步数: %lu\n"
@@ -394,6 +742,7 @@ static void process_motor_command(const char* cmd, const char* params)
                 mode_str,
                 motor_config.is_running ? "运行中" : "停止",
                 driver_enabled ? "启用" : "关闭",
+                position_hold_enabled ? "启用" : "关闭",
                 motor_config.direction == STEP_MOTOR_SPIN_DIR_CLOCKWISE ? "顺时针" : "逆时针",
                 motor_config.uniform_speed_hz,
                 motor_config.accel_steps,
@@ -477,7 +826,7 @@ static void process_motor_command(const char* cmd, const char* params)
     else if (strcmp(cmd, "MOVE_TO") == 0) {
         if (motor_config.mode == CONTROL_MODE_CLOSED_LOOP) {
             float target_angle = atof(params);
-            if (target_angle >= -3600.0f && target_angle <= 3600.0f) { // 允许±10圈
+            if (target_angle >= -36000.0f && target_angle <= 36000.0f) { // 允许±100圈
                 position_control.target_angle = target_angle;
                 int32_t target_pos = (int32_t)(target_angle * STEPS_PER_REVOLUTION / 360.0f);
                 
@@ -696,6 +1045,63 @@ static void process_motor_command(const char* cmd, const char* params)
             send_usb_feedback("请先切换到连续转动模式 (SET_MODE CONTINUOUS)\n");
         }
     }
+    else if (strcmp(cmd, "GET_ESPNOW_STATUS") == 0) {
+        snprintf(tx_buffer, BUFFER_SIZE, 
+                "=== ESP-NOW通信状态 ===\n"
+                "ESP-NOW初始化状态: %s\n"
+                "控制端MAC地址: %02X:%02X:%02X:%02X:%02X:%02X\n"
+                "反馈频率: %d Hz\n"
+                "编码器速度滤波系数: %.2f\n"
+                "当前编码器速度: %.3f rad/s (滤波后)\n"
+                "位置锁定状态: %s\n"
+                "上次速度计算时间: %lld μs\n"
+                "控制命令队列状态: %s\n"
+                "ESP-NOW数据结构大小:\n"
+                "  控制命令: %d 字节\n"
+                "  反馈数据: %d 字节\n"
+                "=====================\n",
+                espnow_initialized ? "已初始化" : "未初始化",
+                controller_mac[0], controller_mac[1], controller_mac[2],
+                controller_mac[3], controller_mac[4], controller_mac[5],
+                FEEDBACK_RATE_HZ,
+                speed_filter_alpha,
+                encoder_speed_filtered,
+                position_hold_enabled ? "启用" : "关闭",
+                last_speed_calc_time,
+                espnow_control_queue != NULL ? "已创建" : "未创建",
+                sizeof(espnow_control_cmd_t),
+                sizeof(espnow_feedback_t));
+        send_usb_feedback(tx_buffer);
+    }
+    else if (strcmp(cmd, "SET_HOLD_POS") == 0) {
+        if (strcmp(params, "ON") == 0 || strcmp(params, "1") == 0) {
+            position_hold_enabled = true;
+            last_position_hold_request = true;
+            // 如果当前不在运行状态，启用驱动器进行位置锁定
+            if (!motor_config.is_running && !closed_loop.is_running) {
+                gpio_set_level(STEP_MOTOR_GPIO_EN, STEP_MOTOR_ENABLE_LEVEL);
+                send_usb_feedback("位置锁定已启用，驱动器已启用进行位置保持\n");
+                ESP_LOGI(TAG, "位置锁定已启用，驱动器已启用");
+            } else {
+                send_usb_feedback("位置锁定已启用，将在运动完成后生效\n");
+                ESP_LOGI(TAG, "位置锁定已启用");
+            }
+        } else if (strcmp(params, "OFF") == 0 || strcmp(params, "0") == 0) {
+            position_hold_enabled = false;
+            last_position_hold_request = false;
+            // 如果当前不在运行状态，关闭驱动器
+            if (!motor_config.is_running && !closed_loop.is_running) {
+                gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
+                send_usb_feedback("位置锁定已关闭，驱动器已关闭\n");
+                ESP_LOGI(TAG, "位置锁定已关闭，驱动器已关闭");
+            } else {
+                send_usb_feedback("位置锁定已关闭，将在运动完成后生效\n");
+                ESP_LOGI(TAG, "位置锁定已关闭");
+            }
+        } else {
+            send_usb_feedback("位置锁定参数无效，使用: ON/OFF 或 1/0\n");
+        }
+    }
     else {
         snprintf(tx_buffer, BUFFER_SIZE, "未知命令: %s\n", cmd);
         send_usb_feedback(tx_buffer);
@@ -788,6 +1194,13 @@ static void open_loop_motor_task(void *arg)
             process_motor_command(cmd.cmd, cmd.params);
         }
         
+        // 处理ESP-NOW控制命令
+        espnow_control_cmd_t espnow_cmd;
+        if (espnow_control_queue != NULL && 
+            xQueueReceive(espnow_control_queue, &espnow_cmd, 0) == pdPASS) {
+            process_espnow_command(&espnow_cmd);
+        }
+        
         // 开环模式：传统的步数控制
         if (motor_config.mode == CONTROL_MODE_OPEN_LOOP && motor_config.is_running) {
             rmt_transmit_config_t tx_config = {
@@ -828,9 +1241,19 @@ static void open_loop_motor_task(void *arg)
             
             // 单次运动完成后自动停止
             motor_config.is_running = false;
-            // 关闭驱动器
-            gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
-            send_usb_feedback("开环运动完成，电机停止，驱动器已关闭\n");
+            
+            // 根据位置锁定状态决定是否关闭驱动器
+            if (position_hold_enabled) {
+                snprintf(tx_buffer, BUFFER_SIZE, "开环运动完成，位置锁定模式：驱动器保持启用\n");
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "开环运动完成，位置锁定模式：驱动器保持启用");
+            } else {
+                // 关闭驱动器
+                gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
+                snprintf(tx_buffer, BUFFER_SIZE, "开环运动完成，正常模式：驱动器已关闭\n");
+                send_usb_feedback(tx_buffer);
+                ESP_LOGI(TAG, "开环运动完成，正常模式：驱动器已关闭");
+            }
         }
         // 连续转动模式：不限步数的匀速转动，支持平滑加减速
         else if (motor_config.mode == CONTROL_MODE_CONTINUOUS && 
@@ -844,6 +1267,18 @@ static void open_loop_motor_task(void *arg)
                 if (xQueueReceive(cmd_queue, &cmd, pdMS_TO_TICKS(10)) == pdPASS) {
                     process_motor_command(cmd.cmd, cmd.params);
                     // 不要break，继续在循环中处理加减速
+                }
+                
+                // 处理ESP-NOW控制命令（在连续转动循环中也要及时处理）
+                espnow_control_cmd_t espnow_cmd;
+                if (espnow_control_queue != NULL && 
+                    xQueueReceive(espnow_control_queue, &espnow_cmd, 0) == pdPASS) {
+                    process_espnow_command(&espnow_cmd);
+                    // 如果模式被切换，退出连续转动循环
+                    if (motor_config.mode != CONTROL_MODE_CONTINUOUS) {
+                        ESP_LOGI(TAG, "连续转动模式被切换，退出循环");
+                        break;
+                    }
                 }
                 
                                  // 持续处理加减速逻辑
@@ -928,6 +1363,9 @@ static void open_loop_motor_task(void *arg)
                                  gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
                                  send_usb_feedback("连续转动已停止，驱动器已关闭\n");
                                  ESP_LOGI(TAG, "连续转动完全停止");
+                                 
+                                 // 完全停止后重置motor_config.is_running状态
+                                 motor_config.is_running = false;
                              } else if (is_direction_switching) {
                                  ESP_LOGI(TAG, "方向切换中，暂时停止脉冲输出，驱动器保持启用");
                              }
@@ -970,6 +1408,8 @@ static void init_usb_serial(void)
     
     const char *init_msg = "\n=== ESP32 简化闭环步进电机控制系统 ===\n"
                           "简化特点: 直接PID频率控制，无复杂移动规划\n"
+                          "支持ESP-NOW无线控制和反馈 (20Hz反馈频率)\n"
+                          "控制端MAC: 48:27:e2:e3:9a:bc\n"
                           "模式控制:\n"
                           "  SET_MODE <OPEN/CLOSED/CONTINUOUS> - 切换开环/闭环/连续转动模式\n"
                           "开环控制命令:\n"
@@ -994,7 +1434,17 @@ static void init_usb_serial(void)
                           "  GET_STATUS           - 获取系统状态\n"
                           "  GET_POS_STATUS       - 获取位置控制状态\n"
                           "  GET_LIMITS           - 查看系统限制参数\n"
+                          "  GET_ESPNOW_STATUS    - 查看ESP-NOW通信状态\n"
+                          "  SET_HOLD_POS <ON/OFF> - 设置位置锁定模式 (ON=启用，OFF=关闭)\n"
                           "  RESET                - 重置计数器和位置\n"
+                          "ESP-NOW功能:\n"
+                          "  自动接收控制指令 (模式、速度、目标位置)\n"
+                          "  自动发送反馈数据 (理论位置/速度、编码器位置/速度)\n"
+                          "  反馈频率: 20Hz，编码器速度已低通滤波\n"
+                          "  支持三种控制模式:\n"
+                          "    - 开环模式 (0): 相对移动，target_angle_rad=移动角度，max_speed_rads=速度\n"
+                          "    - 闭环模式 (1): 绝对位置，target_angle_rad=目标位置，max_speed_rads=最大速度\n"
+                          "    - 连续模式 (2): 连续转动，continuous_speed_rads=转动速度 (正负控制方向)\n"
                           "工作原理: 位置误差 -> PID计算 -> 输出频率 -> 连续脉冲\n"
                           "使用示例:\n"
                           "  开环模式: SET_MODE OPEN -> SET_SPEED 2000 -> SET_DIR CW -> START\n"
@@ -1101,8 +1551,15 @@ static void closed_loop_control_task(void *arg)
                     rmt_disable(motor_chan);
                     rmt_enable(motor_chan);
                     
-                    // 关闭驱动器
-                    gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
+                    // 根据位置锁定状态决定是否关闭驱动器
+                    if (position_hold_enabled && closed_loop.position_reached) {
+                        // 位置到达且启用了位置锁定，保持驱动器启用
+                        ESP_LOGI(TAG, "位置锁定模式：驱动器保持启用");
+                    } else {
+                        // 关闭驱动器
+                        gpio_set_level(STEP_MOTOR_GPIO_EN, !STEP_MOTOR_ENABLE_LEVEL);
+                        ESP_LOGI(TAG, "正常模式：驱动器已关闭");
+                    }
                     
                     // 重置状态
                     last_frequency = 0;
@@ -1168,12 +1625,21 @@ static void position_control_task(void *arg)
                 
                 // 同步到闭环控制结构
                 closed_loop.current_position = position_control.current_position;
+                
+                // 计算编码器速度（带低通滤波）
+                float current_encoder_position_rad = position_control.cumulative_angle * M_PI / 180.0f;
+                calculate_encoder_speed(current_encoder_position_rad);
             } else {
                 // 首次读取，初始化累计位置
                 position_control.cumulative_angle = position_control.current_angle;
                 position_control.current_position = (int32_t)(position_control.cumulative_angle * STEPS_PER_REVOLUTION / 360.0f);
                 closed_loop.current_position = position_control.current_position;
                 position_control.first_read = false;
+                
+                // 初始化编码器速度计算变量
+                last_encoder_position_rad = position_control.cumulative_angle * M_PI / 180.0f;
+                last_speed_calc_time = esp_timer_get_time();
+                encoder_speed_filtered = 0.0f;
             }
             
             position_control.last_raw_angle = raw_angle;
@@ -1312,6 +1778,85 @@ static void init_stepper_motor(void)
     ESP_ERROR_CHECK(rmt_enable(motor_chan));
 }
 
+/**
+ * @brief ESP-NOW反馈任务
+ */
+static void espnow_feedback_task(void *arg)
+{
+    ESP_LOGI(TAG, "ESP-NOW反馈任务启动");
+    
+    espnow_feedback_t feedback;
+    TickType_t last_wake_time = xTaskGetTickCount();
+    const TickType_t feedback_period = pdMS_TO_TICKS(1000 / FEEDBACK_RATE_HZ); // 20Hz = 50ms
+    
+    while (1) {
+        if (espnow_initialized) {
+            // 准备反馈数据
+            memset(&feedback, 0, sizeof(feedback));
+            
+            // 理论位置 (从脉冲数换算弧度)
+            feedback.theoretical_position_rad = steps_to_rads(position_control.current_position);
+            
+            // 理论速度 (从脉冲频率换算)
+            if (motor_config.mode == CONTROL_MODE_CONTINUOUS) {
+                // 连续模式：当前频率换算速度，考虑方向
+                feedback.theoretical_speed_rads = hz_to_rads(continuous_control.current_freq_hz);
+                if (continuous_control.current_direction == STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE) {
+                    feedback.theoretical_speed_rads = -feedback.theoretical_speed_rads;
+                }
+            } else if (motor_config.mode == CONTROL_MODE_CLOSED_LOOP) {
+                // 闭环模式：PID输出频率换算速度，考虑方向
+                feedback.theoretical_speed_rads = hz_to_rads(closed_loop.output_frequency);
+                if (closed_loop.direction == STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE) {
+                    feedback.theoretical_speed_rads = -feedback.theoretical_speed_rads;
+                }
+            } else if (motor_config.mode == CONTROL_MODE_OPEN_LOOP) {
+                // 开环模式：匀速频率换算速度，考虑方向
+                if (motor_config.is_running) {
+                    feedback.theoretical_speed_rads = hz_to_rads(motor_config.uniform_speed_hz);
+                    if (motor_config.direction == STEP_MOTOR_SPIN_DIR_COUNTERCLOCKWISE) {
+                        feedback.theoretical_speed_rads = -feedback.theoretical_speed_rads;
+                    }
+                } else {
+                    feedback.theoretical_speed_rads = 0.0f;
+                }
+            } else {
+                feedback.theoretical_speed_rads = 0.0f;
+            }
+            
+            // 编码器位置 (多圈累加弧度)
+            feedback.encoder_position_rad = position_control.cumulative_angle * M_PI / 180.0f;
+            
+            // 编码器速度 (低通滤波后)
+            feedback.encoder_speed_rads = encoder_speed_filtered;
+            
+            // 当前控制模式
+            feedback.current_mode = motor_config.mode;
+            
+            // 位置到达状态
+            feedback.position_reached = (motor_config.mode == CONTROL_MODE_CLOSED_LOOP) ? 
+                                       closed_loop.position_reached : false;
+            
+            // 位置锁定状态
+            feedback.position_hold_active = position_hold_enabled;
+            
+            // 时间戳
+            feedback.timestamp = (uint32_t)(esp_timer_get_time() / 1000); // 毫秒
+            
+            // 发送反馈
+            esp_err_t ret = send_espnow_feedback(&feedback);
+            if (ret == ESP_OK) {
+                ESP_LOGD(TAG, "ESP-NOW反馈发送: 理论位置=%.3f, 理论速度=%.3f, 编码器位置=%.3f, 编码器速度=%.3f", 
+                         feedback.theoretical_position_rad, feedback.theoretical_speed_rads,
+                         feedback.encoder_position_rad, feedback.encoder_speed_rads);
+            }
+        }
+        
+        // 精确定时，保持20Hz频率
+        vTaskDelayUntil(&last_wake_time, feedback_period);
+    }
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "ESP32 简化闭环步进电机控制系统启动");
@@ -1332,19 +1877,27 @@ void app_main(void)
     // 初始化步进电机硬件
     init_stepper_motor();
     
+    // 初始化ESP-NOW
+    esp_err_t espnow_ret = init_espnow();
+    if (espnow_ret != ESP_OK) {
+        ESP_LOGE(TAG, "ESP-NOW初始化失败: %s", esp_err_to_name(espnow_ret));
+    }
+    
     // 创建任务
     xTaskCreate(usb_rx_task, "usb_rx_task", 4096, NULL, 6, &usb_rx_task_handle);
     xTaskCreate(usb_tx_task, "usb_tx_task", 4096, NULL, 4, &usb_tx_task_handle);
     xTaskCreate(open_loop_motor_task, "open_loop_motor_task", 4096, NULL, 5, &motor_control_task_handle);
     xTaskCreate(closed_loop_control_task, "closed_loop_control_task", 4096, NULL, 7, NULL);
     xTaskCreate(position_control_task, "position_control_task", 4096, NULL, 8, &position_task_handle);
+    xTaskCreate(espnow_feedback_task, "espnow_feedback_task", 4096, NULL, 9, &espnow_feedback_task_handle);
     
     ESP_LOGI(TAG, "所有任务创建完成，简化闭环控制系统开始运行");
     
     // 主循环监控
     while (1) {
         if (usb_rx_task_handle == NULL || usb_tx_task_handle == NULL || 
-            motor_control_task_handle == NULL || position_task_handle == NULL) {
+            motor_control_task_handle == NULL || position_task_handle == NULL ||
+            espnow_feedback_task_handle == NULL) {
             ESP_LOGE(TAG, "任务异常终止，重启系统");
             esp_restart();
         }
