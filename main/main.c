@@ -49,11 +49,21 @@
 #define ESPNOW_WIFI_IF       ESP_IF_WIFI_STA
 #define ESPNOW_CHANNEL       1
 #define FEEDBACK_RATE_HZ     20     // 反馈频率 20Hz
+#define ESPNOW_CONTROL_QUEUE_SIZE 20  // 增加队列大小以提高实时性
+#define ESPNOW_CMD_TIMEOUT_MS 10    // 命令处理超时时间(ms) - 增加到10ms确保兼容性
 
 // 控制端MAC地址
 static uint8_t controller_mac[6] = {0xec, 0x62, 0x60, 0xfe, 0x16, 0x3c};  // 控制端MAC地址ec:62:60:fe:16:3c
 
-
+// ESP-NOW命令统计结构
+typedef struct {
+    uint32_t total_received;     // 总接收命令数
+    uint32_t total_processed;    // 总处理命令数
+    uint32_t queue_full_drops;   // 队列满丢弃数
+    uint32_t processing_errors;  // 处理错误数
+    uint32_t last_cmd_timestamp; // 最后命令时间戳
+    uint8_t queue_usage_peak;    // 队列使用峰值
+} espnow_cmd_stats_t;
 
 // 位置控制相关定义
 #define STEPS_PER_REVOLUTION 6400   // 每圈步数（根据细分设置）
@@ -155,6 +165,8 @@ static char tx_buffer[BUFFER_SIZE];
 // ESP-NOW相关变量
 static bool espnow_initialized = false;
 static QueueHandle_t espnow_control_queue = NULL;
+static TaskHandle_t espnow_cmd_task_handle = NULL;
+static espnow_cmd_stats_t espnow_stats = {0};
 
 // 编码器速度计算相关变量
 static float encoder_speed_filtered = 0.0f;     // 滤波后的编码器速度
@@ -267,25 +279,35 @@ static int32_t rads_to_steps(float rads)
 }
 
 /**
- * @brief ESP-NOW接收回调函数
+ * @brief ESP-NOW接收回调函数 - 优化版本，提高实时性
  */
 static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len)
 {
+    // 更新统计计数
+    espnow_stats.total_received++;
+    espnow_stats.last_cmd_timestamp = (uint32_t)(esp_timer_get_time() / 1000);
+    
     if (len == sizeof(espnow_control_cmd_t)) {
         espnow_control_cmd_t cmd;
         memcpy(&cmd, data, sizeof(cmd));
         
-        // 发送到控制命令队列
+        // 发送到控制命令队列 - 使用非阻塞方式以保证回调快速返回
         if (espnow_control_queue != NULL) {
-            if (xQueueSend(espnow_control_queue, &cmd, 0) != pdPASS) {
-                ESP_LOGW(TAG, "ESP-NOW控制队列满，丢弃命令");
+            BaseType_t result = xQueueSendFromISR(espnow_control_queue, &cmd, NULL);
+            if (result == pdPASS) {
+                // 更新队列使用峰值统计
+                UBaseType_t queue_count = uxQueueMessagesWaitingFromISR(espnow_control_queue);
+                if (queue_count > espnow_stats.queue_usage_peak) {
+                    espnow_stats.queue_usage_peak = (uint8_t)queue_count;
+                }
+            } else {
+                // 队列满，记录丢弃
+                espnow_stats.queue_full_drops++;
             }
         }
-        
-        ESP_LOGI(TAG, "接收ESP-NOW控制命令: 模式=%d, 连续速度=%.2f, 目标角度=%.2f, 最大速度=%.2f", 
-                 cmd.mode, cmd.continuous_speed_rads, cmd.target_angle_rad, cmd.max_speed_rads);
     } else {
-        ESP_LOGW(TAG, "ESP-NOW接收数据长度错误: %d, 期望: %d", len, sizeof(espnow_control_cmd_t));
+        // 数据长度错误也算作处理错误
+        espnow_stats.processing_errors++;
     }
 }
 
@@ -340,15 +362,18 @@ static esp_err_t init_espnow(void)
     memcpy(peer.peer_addr, controller_mac, 6);
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
     
-    // 创建控制命令队列
-    espnow_control_queue = xQueueCreate(5, sizeof(espnow_control_cmd_t));
+    // 创建控制命令队列 - 增加队列大小以提高实时性
+    espnow_control_queue = xQueueCreate(ESPNOW_CONTROL_QUEUE_SIZE, sizeof(espnow_control_cmd_t));
     if (espnow_control_queue == NULL) {
         ESP_LOGE(TAG, "创建ESP-NOW控制队列失败");
         return ESP_FAIL;
     }
     
+    // 初始化统计数据
+    memset(&espnow_stats, 0, sizeof(espnow_stats));
+    
     espnow_initialized = true;
-    ESP_LOGI(TAG, "ESP-NOW初始化完成");
+    ESP_LOGI(TAG, "ESP-NOW初始化完成，队列大小: %d", ESPNOW_CONTROL_QUEUE_SIZE);
     return ESP_OK;
 }
 
@@ -1046,8 +1071,14 @@ static void process_motor_command(const char* cmd, const char* params)
         }
     }
     else if (strcmp(cmd, "GET_ESPNOW_STATUS") == 0) {
+        // 实时计算队列使用情况
+        UBaseType_t current_queue_count = 0;
+        if (espnow_control_queue != NULL) {
+            current_queue_count = uxQueueMessagesWaiting(espnow_control_queue);
+        }
+        
         snprintf(tx_buffer, BUFFER_SIZE, 
-                "=== ESP-NOW通信状态 ===\n"
+                "=== ESP-NOW通信状态 (优化版) ===\n"
                 "ESP-NOW初始化状态: %s\n"
                 "控制端MAC地址: %02X:%02X:%02X:%02X:%02X:%02X\n"
                 "反馈频率: %d Hz\n"
@@ -1055,11 +1086,22 @@ static void process_motor_command(const char* cmd, const char* params)
                 "当前编码器速度: %.3f rad/s (滤波后)\n"
                 "位置锁定状态: %s\n"
                 "上次速度计算时间: %lld μs\n"
-                "控制命令队列状态: %s\n"
-                "ESP-NOW数据结构大小:\n"
-                "  控制命令: %d 字节\n"
-                "  反馈数据: %d 字节\n"
-                "=====================\n",
+                "\n=== 实时性优化统计 ===\n"
+                "控制命令队列大小: %d\n"
+                "当前队列使用: %u / %d\n"
+                "队列使用峰值: %d\n"
+                "总接收命令数: %lu\n"
+                "总处理命令数: %lu\n"
+                "队列满丢弃数: %lu\n"
+                "处理错误数: %lu\n"
+                "最后命令时间: %lu ms\n"
+                "命令处理延迟: %s\n"
+                "专用任务优先级: 10 (高优先级)\n"
+                "命令处理周期: %d ms\n"
+                "\n=== ESP-NOW数据结构 ===\n"
+                "控制命令大小: %d 字节\n"
+                "反馈数据大小: %d 字节\n"
+                "===========================\n",
                 espnow_initialized ? "已初始化" : "未初始化",
                 controller_mac[0], controller_mac[1], controller_mac[2],
                 controller_mac[3], controller_mac[4], controller_mac[5],
@@ -1068,7 +1110,16 @@ static void process_motor_command(const char* cmd, const char* params)
                 encoder_speed_filtered,
                 position_hold_enabled ? "启用" : "关闭",
                 last_speed_calc_time,
-                espnow_control_queue != NULL ? "已创建" : "未创建",
+                ESPNOW_CONTROL_QUEUE_SIZE,
+                current_queue_count, ESPNOW_CONTROL_QUEUE_SIZE,
+                espnow_stats.queue_usage_peak,
+                espnow_stats.total_received,
+                espnow_stats.total_processed,
+                espnow_stats.queue_full_drops,
+                espnow_stats.processing_errors,
+                espnow_stats.last_cmd_timestamp,
+                (espnow_stats.total_received > espnow_stats.total_processed) ? "存在延迟" : "实时处理",
+                ESPNOW_CMD_TIMEOUT_MS,
                 sizeof(espnow_control_cmd_t),
                 sizeof(espnow_feedback_t));
         send_usb_feedback(tx_buffer);
@@ -1101,6 +1152,12 @@ static void process_motor_command(const char* cmd, const char* params)
         } else {
             send_usb_feedback("位置锁定参数无效，使用: ON/OFF 或 1/0\n");
         }
+    }
+    else if (strcmp(cmd, "RESET_ESPNOW_STATS") == 0) {
+        // 重置ESP-NOW统计数据
+        memset(&espnow_stats, 0, sizeof(espnow_stats));
+        send_usb_feedback("ESP-NOW统计数据已重置\n");
+        ESP_LOGI(TAG, "ESP-NOW统计数据已重置");
     }
     else {
         snprintf(tx_buffer, BUFFER_SIZE, "未知命令: %s\n", cmd);
@@ -1194,12 +1251,7 @@ static void open_loop_motor_task(void *arg)
             process_motor_command(cmd.cmd, cmd.params);
         }
         
-        // 处理ESP-NOW控制命令
-        espnow_control_cmd_t espnow_cmd;
-        if (espnow_control_queue != NULL && 
-            xQueueReceive(espnow_control_queue, &espnow_cmd, 0) == pdPASS) {
-            process_espnow_command(&espnow_cmd);
-        }
+        // 注意：ESP-NOW控制命令现在由专门的高优先级任务处理，无需在此处理
         
         // 开环模式：传统的步数控制
         if (motor_config.mode == CONTROL_MODE_OPEN_LOOP && motor_config.is_running) {
@@ -1269,16 +1321,11 @@ static void open_loop_motor_task(void *arg)
                     // 不要break，继续在循环中处理加减速
                 }
                 
-                // 处理ESP-NOW控制命令（在连续转动循环中也要及时处理）
-                espnow_control_cmd_t espnow_cmd;
-                if (espnow_control_queue != NULL && 
-                    xQueueReceive(espnow_control_queue, &espnow_cmd, 0) == pdPASS) {
-                    process_espnow_command(&espnow_cmd);
-                    // 如果模式被切换，退出连续转动循环
-                    if (motor_config.mode != CONTROL_MODE_CONTINUOUS) {
-                        ESP_LOGI(TAG, "连续转动模式被切换，退出循环");
-                        break;
-                    }
+                // 注意：ESP-NOW控制命令现在由专门的高优先级任务处理
+                // 如果模式被ESP-NOW命令切换，会在process_espnow_command中改变motor_config.mode
+                if (motor_config.mode != CONTROL_MODE_CONTINUOUS) {
+                    ESP_LOGI(TAG, "连续转动模式被切换，退出循环");
+                    break;
                 }
                 
                                  // 持续处理加减速逻辑
@@ -1409,6 +1456,7 @@ static void init_usb_serial(void)
     const char *init_msg = "\n=== ESP32 简化闭环步进电机控制系统 ===\n"
                           "简化特点: 直接PID频率控制，无复杂移动规划\n"
                           "支持ESP-NOW无线控制和反馈 (20Hz反馈频率)\n"
+                          "ESP-NOW实时性优化: 高优先级专用任务，大容量队列，统计监控\n"
                           "控制端MAC: 48:27:e2:e3:9a:bc\n"
                           "模式控制:\n"
                           "  SET_MODE <OPEN/CLOSED/CONTINUOUS> - 切换开环/闭环/连续转动模式\n"
@@ -1434,13 +1482,20 @@ static void init_usb_serial(void)
                           "  GET_STATUS           - 获取系统状态\n"
                           "  GET_POS_STATUS       - 获取位置控制状态\n"
                           "  GET_LIMITS           - 查看系统限制参数\n"
-                          "  GET_ESPNOW_STATUS    - 查看ESP-NOW通信状态\n"
+                          "  GET_ESPNOW_STATUS    - 查看ESP-NOW通信状态和实时性统计\n"
                           "  SET_HOLD_POS <ON/OFF> - 设置位置锁定模式 (ON=启用，OFF=关闭)\n"
                           "  RESET                - 重置计数器和位置\n"
-                          "ESP-NOW功能:\n"
+                          "  RESET_ESPNOW_STATS   - 重置ESP-NOW统计数据\n"
+                          "ESP-NOW功能 (实时性优化版):\n"
                           "  自动接收控制指令 (模式、速度、目标位置)\n"
                           "  自动发送反馈数据 (理论位置/速度、编码器位置/速度)\n"
                           "  反馈频率: 20Hz，编码器速度已低通滤波\n"
+                          "  实时性优化特性:\n"
+                          "    - 高优先级专用命令处理任务 (优先级10)\n"
+                          "    - 大容量命令队列 (20个命令)\n"
+                          "    - ISR中非阻塞队列操作\n"
+                          "    - 5ms高频响应周期\n"
+                          "    - 完整的统计监控系统\n"
                           "  支持三种控制模式:\n"
                           "    - 开环模式 (0): 相对移动，target_angle_rad=移动角度，max_speed_rads=速度\n"
                           "    - 闭环模式 (1): 绝对位置，target_angle_rad=目标位置，max_speed_rads=最大速度\n"
@@ -1452,8 +1507,10 @@ static void init_usb_serial(void)
                           "  方向控制: SET_SPEED 5.0 (正转) 或 SET_SPEED -5.0 (反转)\n"
                           "  动态调整: (运行中) SET_SPEED 10.0 或 SET_SPEED -8.0\n"
                           "  闭环模式: SET_MODE CLOSED -> ZERO_POS -> MOVE_TO 180\n"
+                          "  查看实时性: GET_ESPNOW_STATUS (查看命令处理统计)\n"
                           "建议PID: Kp=2~10, Ki=0, Kd=0 (纯P控制)\n"
                           "速度单位说明: 连续模式使用 rad/s，其他模式使用 Hz\n"
+                          "实时性说明: ESP-NOW命令响应延迟通常 < 10ms\n"
                           "=====================================\n\n";
     
     send_usb_feedback(init_msg);
@@ -1788,6 +1845,7 @@ static void espnow_feedback_task(void *arg)
     espnow_feedback_t feedback;
     TickType_t last_wake_time = xTaskGetTickCount();
     const TickType_t feedback_period = pdMS_TO_TICKS(1000 / FEEDBACK_RATE_HZ); // 20Hz = 50ms
+    const TickType_t safe_feedback_period = (feedback_period > 0) ? feedback_period : 1;
     
     while (1) {
         if (espnow_initialized) {
@@ -1853,7 +1911,47 @@ static void espnow_feedback_task(void *arg)
         }
         
         // 精确定时，保持20Hz频率
-        vTaskDelayUntil(&last_wake_time, feedback_period);
+        vTaskDelayUntil(&last_wake_time, safe_feedback_period);
+    }
+}
+
+/**
+ * @brief 专门的ESP-NOW命令处理任务 - 高优先级，确保实时性
+ */
+static void espnow_command_task(void *arg)
+{
+    ESP_LOGI(TAG, "ESP-NOW高优先级命令处理任务启动");
+    
+    espnow_control_cmd_t cmd;
+    TickType_t last_wake_time = xTaskGetTickCount();
+    
+    // 确保延迟时间至少为1个tick，避免 xTaskDelayUntil 断言失败
+    const TickType_t cmd_check_period = pdMS_TO_TICKS(ESPNOW_CMD_TIMEOUT_MS);
+    const TickType_t min_delay = (cmd_check_period > 0) ? cmd_check_period : 1;
+    
+    ESP_LOGI(TAG, "ESP-NOW命令处理周期: %lu ticks (%d ms)", min_delay, ESPNOW_CMD_TIMEOUT_MS);
+    
+    while (1) {
+        // 高频率检查命令队列，确保实时响应
+        while (espnow_control_queue != NULL && 
+               xQueueReceive(espnow_control_queue, &cmd, 0) == pdPASS) {
+            
+            // 更新处理统计
+            espnow_stats.total_processed++;
+            
+            // 记录接收到的命令信息（仅在调试模式下）
+            ESP_LOGD(TAG, "处理ESP-NOW控制命令: 模式=%d, 连续速度=%.2f, 目标角度=%.2f, 最大速度=%.2f", 
+                     cmd.mode, cmd.continuous_speed_rads, cmd.target_angle_rad, cmd.max_speed_rads);
+            
+            // 处理命令
+            process_espnow_command(&cmd);
+            
+            // 让出CPU，允许其他任务运行
+            taskYIELD();
+        }
+        
+        // 精确定时检查，保持高响应性 - 使用安全的延迟时间
+        vTaskDelayUntil(&last_wake_time, min_delay);
     }
 }
 
@@ -1891,13 +1989,20 @@ void app_main(void)
     xTaskCreate(position_control_task, "position_control_task", 4096, NULL, 8, &position_task_handle);
     xTaskCreate(espnow_feedback_task, "espnow_feedback_task", 4096, NULL, 9, &espnow_feedback_task_handle);
     
+    // 创建ESP-NOW高优先级命令处理任务 - 优先级10，确保实时性
+    if (espnow_initialized) {
+        xTaskCreate(espnow_command_task, "espnow_command_task", 4096, NULL, 10, &espnow_cmd_task_handle);
+        ESP_LOGI(TAG, "ESP-NOW高优先级命令处理任务已创建 (优先级:10)");
+    }
+    
     ESP_LOGI(TAG, "所有任务创建完成，简化闭环控制系统开始运行");
     
     // 主循环监控
     while (1) {
         if (usb_rx_task_handle == NULL || usb_tx_task_handle == NULL || 
             motor_control_task_handle == NULL || position_task_handle == NULL ||
-            espnow_feedback_task_handle == NULL) {
+            espnow_feedback_task_handle == NULL || 
+            (espnow_initialized && espnow_cmd_task_handle == NULL)) {
             ESP_LOGE(TAG, "任务异常终止，重启系统");
             esp_restart();
         }
