@@ -53,7 +53,7 @@
 #define ESPNOW_CMD_TIMEOUT_MS 10    // 命令处理超时时间(ms) - 增加到10ms确保兼容性
 
 // 控制端MAC地址
-static uint8_t controller_mac[6] = {0xec, 0x62, 0x60, 0xfe, 0x16, 0x3c};  // 控制端MAC地址ec:62:60:fe:16:3c
+static uint8_t controller_mac[6] = {0xf8, 0xb3, 0xb7, 0x56, 0x96, 0x34};  // 控制端MAC地址(f8:b3:b7:56:96:34)
 
 // ESP-NOW命令统计结构
 typedef struct {
@@ -71,7 +71,7 @@ typedef struct {
 #define MAX_POSITION_ERROR   6400000   // 最大位置误差（步数）
 #define MAX_SINGLE_MOVE      800    // 单次最大移动步数
 #define MAX_FREQUENCY        32000   // 最大频率
-#define MAX_POSITION_FREQUENCY 10000   // 最大位置闭环频率
+#define MAX_POSITION_FREQUENCY 6000   // 最大位置闭环频率
 
 // 闭环控制模式
 typedef enum {
